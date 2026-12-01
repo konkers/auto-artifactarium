@@ -48,8 +48,9 @@ use std::fmt::Write;
 
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
+use protobuf::Message;
 use rsa::{RsaPrivateKey, pkcs1::DecodeRsaPrivateKey};
-use tracing::{error, info, info_span, instrument, trace, warn};
+use tracing::{debug, error, info, info_span, instrument, trace, warn};
 
 use crate::connection::parse_connection_packet;
 use crate::crypto::{bruteforce, decrypt_command, lookup_initial_key};
@@ -77,6 +78,7 @@ mod connection;
 mod crypto;
 mod cs_rand;
 mod kcp;
+pub mod oodle;
 mod unk_util;
 
 const PORTS: [u16; 2] = [22101, 22102];
@@ -204,6 +206,8 @@ pub struct GameSniffer {
     rsa_keys: Vec<RsaPrivateKey>,
     sent_time: Option<u64>,
     possible_seeds: Vec<u64>,
+    /// One Oodle Network stream per direction; reset on a new handshake.
+    decompressors: HashMap<PacketDirection, Option<oodle::TcpDecoder>>,
 }
 
 impl GameSniffer {
@@ -237,6 +241,7 @@ impl GameSniffer {
                 self.recv_kcp = None;
                 self.sent_kcp = None;
                 self.key = None;
+                self.decompressors.clear();
                 Some(GamePacket::Connection(packet))
             }
             ConnectionPacket::HandshakeEstablished | ConnectionPacket::Disconnected => {
@@ -274,7 +279,7 @@ impl GameSniffer {
             let commands = kcp
                 .receive_segments(kcp_seg)
                 .into_iter()
-                .filter_map(|data| self.receive_command(data))
+                .filter_map(|data| self.receive_command(direction, data))
                 .collect();
 
             return Some(commands);
@@ -284,7 +289,11 @@ impl GameSniffer {
     }
 
     #[instrument(skip_all, fields(len = data.len()))]
-    fn receive_command(&mut self, mut data: Vec<u8>) -> Option<GameCommand> {
+    fn receive_command(
+        &mut self,
+        direction: PacketDirection,
+        mut data: Vec<u8>,
+    ) -> Option<GameCommand> {
         let key_r = match &self.key {
             None => {
                 let key = lookup_initial_key(&self.initial_keys, &data);
@@ -366,7 +375,10 @@ impl GameSniffer {
 
         decrypt_command(key, &mut data);
 
-        let command = GameCommand::try_new(data)?;
+        let mut command = GameCommand::try_new(data)?;
+        if !self.decompress(direction, &mut command) {
+            return None;
+        }
 
         let span = info_span!("command", ?command);
         let _enter = span.enter();
@@ -415,4 +427,62 @@ pub fn matches_avatar_packet(game_command: &GameCommand) -> Option<Vec<r#gen::pr
     }
 
     return matches_avatars_all_data_notify(&game_command.proto_data);
+}
+
+/// `PacketHead` field the server sets on a compressed message: the body's
+/// length once decompressed. Not in the protos, so it is read from the
+/// header's unknown fields.
+const COMPRESSED_LEN_FIELD: u32 = 8;
+
+/// The decompressed length a command's header declares, if it was sent compressed.
+fn compressed_len(command: &GameCommand) -> Option<usize> {
+    let header_len = command.header_len as usize;
+    let header = PacketHead::parse_from_bytes(command.proto_data.get(..header_len)?).ok()?;
+    match header.unknown_fields().get(COMPRESSED_LEN_FIELD)? {
+        protobuf::UnknownValueRef::Varint(declared) => {
+            Some(usize::try_from(declared).unwrap_or(usize::MAX))
+        }
+        _ => None,
+    }
+}
+
+impl GameSniffer {
+    /// Decompress `command`'s body in place if its header says it was sent
+    /// compressed (Oodle Network 1, TCP mode). Every flagged message of one
+    /// direction feeds the same adaptive model, so they must be decoded in
+    /// order; after a failure that direction is skipped until the next
+    /// handshake. Returns `false` when the command must be dropped.
+    fn decompress(&mut self, direction: PacketDirection, command: &mut GameCommand) -> bool {
+        let Some(raw_len) = compressed_len(command) else {
+            return true;
+        };
+        let slot = self
+            .decompressors
+            .entry(direction)
+            .or_insert_with(|| Some(oodle::TcpDecoder::new()));
+        let Some(decoder) = slot.as_mut() else {
+            return false;
+        };
+        let header_len = command.header_len as usize;
+        match decoder.decode(&command.proto_data[header_len..], raw_len) {
+            Ok(raw) => {
+                debug!(
+                    command_id = command.command_id,
+                    sent = command.proto_data.len() - header_len,
+                    decompressed = raw.len(),
+                    "decompressed"
+                );
+                command.proto_data.truncate(header_len);
+                command.proto_data.extend_from_slice(&raw);
+                command.data_len = raw.len() as u32;
+                true
+            }
+            Err(error) => {
+                *slot = None;
+                warn!(?direction, command_id = command.command_id, decompressed = raw_len, %error,
+                    "compressed message did not decode; skipping later compressed messages until the next handshake");
+                false
+            }
+        }
+    }
 }
